@@ -5,7 +5,10 @@
 // straight on and comes forward; the rest stand spine-out. The shelf runs
 // once, from the first book to the last, and stops at both ends. Wheel, drag, arrow keys, the toolbar arrows and
 // clicks slide the shelf; clicking the middle cover (or Space / Enter)
-// opens the existing detail page from that cover.
+// opens the existing detail page from that cover. Clicking an empty part
+// of the shelf once it has stopped closes the middle book too, so every
+// book stands spine-out; any click on a book or move of the shelf opens
+// the middle one again.
 //
 // It reads the globals app.js already defines (books, bookElements,
 // openBookDetail, ...) and leaves the classic shelf in the DOM, hidden.
@@ -42,6 +45,8 @@ function start(api) {
   let s = 0, T = 0, hover = -1, active = -1;
   let mx = innerWidth / 2, my = innerHeight / 2;
   let downX = null, T0 = 0, dragging = false, suppressClick = false;
+  // How far the middle book is turned out: 1 open, 0 all spines.
+  let openAmt = 1, openT = 1;
 
   const mod = (a, n) => ((a % n) + n) % n;
   const sstep = (x) => x * x * (3 - 2 * x);
@@ -129,8 +134,7 @@ function start(api) {
       el.addEventListener("pointerleave", () => { if (hover === v) hover = -1; });
       el.addEventListener("click", () => {
         if (suppressClick) { suppressClick = false; return; }
-        if (Math.abs(t.r) < 0.5) openActive();
-        else T = Math.round(T + t.r);
+        pickTape(t);
       });
       applySize(t);
       applyColors(t);
@@ -181,7 +185,15 @@ function start(api) {
     openBookDetail(t.index, { sourceElement: t.cover });
   }
 
-  function step(dir) { T = Math.round(T) + dir; }
+  function step(dir) { T = Math.round(T) + dir; openT = 1; }
+
+  // A click on a book: the open middle cover opens its page; with the
+  // shelf closed, the book turns out (sliding to it first if needed).
+  function pickTape(t) {
+    if (openT === 1 && openAmt > 0.5 && Math.abs(t.r) < 0.5) openActive();
+    else T = Math.round(T + t.r);
+    openT = 1;
+  }
 
   // ---- input ----
   host.addEventListener("wheel", (event) => {
@@ -190,6 +202,7 @@ function start(api) {
     if (api.detailIndex !== null || !N) return;
     const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
     T += (delta / (14 * scale + 42 * scale)) * 0.5;
+    openT = 1;
     clearTimeout(host._wheel);
     host._wheel = setTimeout(() => { T = Math.round(T); }, 160);
   }, { passive: false });
@@ -207,7 +220,7 @@ function start(api) {
     my = event.clientY;
     if (downX === null) return;
     const dx = event.clientX - downX;
-    if (!dragging && Math.abs(dx) > 5) dragging = true;
+    if (!dragging && Math.abs(dx) > 5) { dragging = true; openT = 1; }
     if (dragging) T = T0 - dx / (56 * scale);
   });
   addEventListener("pointerup", () => {
@@ -234,7 +247,7 @@ function start(api) {
     const x = event.clientX;
     const y = event.clientY;
     const centre = centreTape();
-    if (centre && inside(centre.cover.getBoundingClientRect(), x, y)) {
+    if (centre && openT === 1 && openAmt > 0.5 && inside(centre.cover.getBoundingClientRect(), x, y)) {
       openActive();
       return;
     }
@@ -244,9 +257,9 @@ function start(api) {
       if (!inside(t.spine.getBoundingClientRect(), x, y)) continue;
       if (!hit || Math.abs(t.r) < Math.abs(hit.r)) hit = t;
     }
-    if (!hit) return;
-    if (Math.abs(hit.r) < 0.5) openActive();
-    else T = Math.round(T + hit.r);
+    if (hit) { pickTape(hit); return; }
+    // Empty part of the shelf: once it has stopped, close the middle book.
+    if (Math.abs(T - s) < 0.05) openT = 0;
   });
 
   // Toolbar arrows: take over before app.js's own handlers.
@@ -273,7 +286,8 @@ function start(api) {
     } else if ((isSpace || event.key === "Enter") && !event.repeat) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      openActive();
+      if (openT === 1) openActive();
+      else openT = 1;
     }
   }, true);
 
@@ -298,6 +312,10 @@ function start(api) {
       }
     }
 
+    if (inDetail) openT = 1;
+    openAmt += (openT - openAmt) * (reduced ? 1 : 1 - Math.exp(-6 * dt));
+    if (Math.abs(openT - openAmt) < 1e-3) openAmt = openT;
+
     // One run of books: no going past the first or the last.
     T = Math.min(Math.max(T, 0), N - 1);
 
@@ -312,18 +330,18 @@ function start(api) {
     const centreDims = dims(books[refs[a]]);
     const cy = box.bottom - 6 - centreDims.h / 2;
     const settled = Math.abs(T - s) < 0.3;
-    const onCover = !inDetail && settled &&
+    const onCover = !inDetail && settled && openAmt > 0.5 &&
       Math.abs(mx - cx) < 0.55 * centreDims.cw && Math.abs(my - cy) < 0.55 * centreDims.h;
     host.style.cursor = onCover ? "pointer" : "";
 
-    const ps = Pf(s), es = extraF(s);
+    const ps = Pf(s), es = extraF(s) * openAmt;
     const lim = box.width / 2 + maxCover;
     const le = reduced ? 1 : 1 - Math.exp(-12 * dt);
     for (const t of tapes) {
       const r = t.v - s;
       t.r = r;
       const x = P(Math.round(s + r)) - ps + es * B(r);
-      const liftTarget = hover === t.v && Math.abs(r) > 0.5 && !inDetail ? 1 : 0;
+      const liftTarget = hover === t.v && (Math.abs(r) > 0.5 || openAmt < 0.5) && !inDetail ? 1 : 0;
       t.lift += (liftTarget - t.lift) * le;
       if (Math.abs(x) > lim) {
         if (!t.hidden) { t.el.style.visibility = "hidden"; t.hidden = true; }
@@ -335,7 +353,7 @@ function start(api) {
       // Closed books sit with their spines on one front plane (z = 0). The
       // middle one first slides straight out (pull), and only turns (o) once
       // it is well clear; fully out, its whole box is in front of the row.
-      const near = Math.max(0, 1 - Math.abs(r));
+      const near = Math.max(0, 1 - Math.abs(r)) * openAmt;
       const pull = sstep(Math.min(1, near * 2));
       const o = sstep(Math.max(0, (near - 0.4) / 0.6));
       const y = -o * 0.02 * maxH - t.lift * 0.045 * maxH;
