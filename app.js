@@ -301,6 +301,8 @@ let activeIndex = null;
 let pinnedIndex = null;
 let userBooks = readUserBooks();
 let showMyRoomFirst = readShowMyRoomFirst();
+// Set once the first space has been chosen, so a late-arriving shelf does not move someone already browsing.
+let initialSpaceSettled = false;
 let myRoomName = readRoomName();
 let activeSpace = "brooke";
 let myShelfFilter = "all";
@@ -800,6 +802,14 @@ async function syncSettingsToSupabase() {
   if (error) console.error("Supabase user_settings upsert failed", error);
 }
 
+// A signed-in shelf arrives after the first paint; open it then if the person has not gone anywhere yet.
+function openOwnRoomAfterRemoteLoad() {
+  if (initialSpaceSettled) return;
+  initialSpaceSettled = true;
+  const untouched = myShelf.hidden && detailIndex === null && addBookPanel.hidden && bookIndex.hidden;
+  if (untouched && hasSavedBooks()) openMyShelf({ view: "room", restoreFocus: false });
+}
+
 async function initializeSupabaseAuth() {
   const client = getSupabaseClient();
   if (!client) return;
@@ -813,6 +823,7 @@ async function initializeSupabaseAuth() {
     await loadSettingsFromSupabase();
     await loadShelfFromSupabase();
     await syncLocalShelfToSupabase();
+    openOwnRoomAfterRemoteLoad();
   }
   client.auth.onAuthStateChange(async (_event, session) => {
     supabaseSession = session || null;
@@ -2693,7 +2704,9 @@ window.addEventListener("resize", () => {
   if (detailIndex !== null && !detail.classList.contains("is-returning")) positionDetailBook();
 });
 
-if (showMyRoomFirst && hasSavedBooks()) {
+// People who have started their own shelf land in it; Brooke's space stays the sample for newcomers.
+if (hasSavedBooks()) {
+  initialSpaceSettled = true;
   requestAnimationFrame(() => openMyShelf({ view: "room", restoreFocus: false }));
 }
 
