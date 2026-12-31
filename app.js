@@ -2465,12 +2465,7 @@ async function refreshReadingPanel() {
     }
     const tasks = [];
     if (!reading.stats[reading.mode]) tasks.push(() => loadReadingStats(reading.mode));
-    if (!reading.year) tasks.push(() => callWereadMe("stats", { mode: "annually" }).then((data) => { reading.year = data; }));
-    if (!reading.monthTops) {
-      tasks.push(() => callWereadMe("monthTops", { year: new Date().getFullYear() })
-        .then((data) => { reading.monthTops = data.months || []; })
-        .catch((error) => { console.warn(error); reading.monthTops = []; }));
-    }
+    if (!reading.year) tasks.push(() => loadDefaultReadingYear());
     if (!reading.notebooks) tasks.push(() => callWereadMe("notebooks").then((data) => { reading.notebooks = data.books || []; }));
     if (!reading.progress) tasks.push(() => loadReadingProgress());
     if (!reading.recommend) {
@@ -2505,6 +2500,63 @@ async function refreshReadingPanel() {
   reading.loading = null;
   readingProgress.reset();
   renderReadingPanel();
+}
+
+// ---- The year of the calendar, monthly bars and month cards ----
+// WeRead's years run on Beijing time. Each year's annual stats and month
+// tops are kept once loaded, so going back and forth is instant.
+const FIRST_READING_YEAR = 2015;
+const readingYears = new Map();
+
+function beijingYear() {
+  return new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear();
+}
+
+async function fetchReadingYear(year) {
+  if (readingYears.has(year)) return readingYears.get(year);
+  const [annual, tops] = await Promise.all([
+    callWereadMe("stats", { mode: "annually", year }),
+    callWereadMe("monthTops", { year }).then((data) => data.months || []).catch((error) => { console.warn(error); return []; }),
+  ]);
+  const entry = { year: { ...annual, selectedYear: year }, monthTops: tops };
+  readingYears.set(year, entry);
+  return entry;
+}
+
+function useReadingYear(entry) {
+  reading.year = entry.year;
+  reading.monthTops = entry.monthTops;
+}
+
+// The current year; in the first weeks of a year with nothing read yet,
+// the year before, so January doesn't open on an empty calendar.
+async function loadDefaultReadingYear() {
+  const year = beijingYear();
+  let entry = await fetchReadingYear(year);
+  const empty = !(Number(entry.year.totalReadTime) > 0) && !readingDailyMap(entry.year).size;
+  const nowBj = new Date(Date.now() + 8 * 3600 * 1000);
+  if (empty && nowBj.getUTCMonth() === 0) {
+    try { entry = await fetchReadingYear(year - 1); } catch (error) { console.warn(error); }
+  }
+  useReadingYear(entry);
+}
+
+async function switchReadingYear(year) {
+  if (reading.yearLoading || year < FIRST_READING_YEAR || year > beijingYear()) return;
+  if (!readingYears.has(year)) {
+    reading.yearLoading = true;
+    renderReadingPanel();
+  }
+  const scroll = readingPanel.scrollTop;
+  try {
+    useReadingYear(await fetchReadingYear(year));
+  } catch (error) {
+    console.warn(error);
+    reading.error = readingErrorText(error);
+  }
+  reading.yearLoading = false;
+  renderReadingPanel();
+  readingPanel.scrollTop = scroll;
 }
 
 // Covers the dashboard shows without scrolling far: month tops, 读得最多,
@@ -2701,6 +2753,7 @@ function wereadDay(value) {
 }
 
 function readingYearNumber(year) {
+  if (year?.selectedYear) return year.selectedYear;
   const now = new Date().getFullYear();
   const fromData = wereadDay(year?.baseTime)?.year;
   return fromData && Math.abs(fromData - now) <= 1 ? fromData : now;
@@ -3195,7 +3248,7 @@ function insightsMonthTopsMarkup() {
 function insightsHeatmapMarkup(year) {
   const yearNumber = readingYearNumber(year);
   const byDay = readingDailyMap(year);
-  if (!byDay.size) return `<p class="ri-empty">微信读书这次没有返回每天的阅读数据。</p>`;
+  if (!byDay.size) return `<p class="ri-empty">${yearNumber} 年还没有阅读记录。</p>`;
   const level = (seconds) => (!seconds ? 0 : seconds < 900 ? 1 : seconds < 1800 ? 2 : seconds < 3600 ? 3 : 4);
   const today = new Date();
   const start = new Date(yearNumber, 0, 1);
@@ -3294,7 +3347,7 @@ function posterPeriodLabel(mode) {
   const now = new Date();
   if (mode === "weekly") return "本周";
   if (mode === "monthly") return `${now.getFullYear()} 年 ${now.getMonth() + 1} 月`;
-  if (mode === "annually") return `${readingYearNumber(reading.year)} 年`;
+  if (mode === "annually") return `${readingYearNumber(reading.stats.annually)} 年`;
   return "全部时间";
 }
 
@@ -3569,9 +3622,13 @@ function readingInsightsMarkup() {
   const yearNumber = readingYearNumber(year);
   const progressBooks = reading.progress || [];
   return `
-    <div class="ri">
+    <div class="ri${reading.yearLoading ? " is-year-loading" : ""}">
       <header class="ri-title">
-        <p>${yearNumber}</p>
+        <div class="ri-year" role="group" aria-label="选择年份">
+          <button type="button" data-reading-year="-1" aria-label="上一年" ${yearNumber <= FIRST_READING_YEAR || reading.yearLoading ? "disabled" : ""}>‹</button>
+          <span>${yearNumber}</span>
+          <button type="button" data-reading-year="1" aria-label="下一年" ${yearNumber >= beijingYear() || reading.yearLoading ? "disabled" : ""}>›</button>
+        </div>
         <h3>Reading<br />Record</h3>
       </header>
       ${reading.error ? `<p class="reading-error">${escapeHtml(reading.error)}</p>` : ""}
@@ -5546,6 +5603,11 @@ readingPanelBody.addEventListener("click", async (event) => {
     openPosterSheet();
     return;
   }
+  const yearButton = target?.closest("[data-reading-year]");
+  if (yearButton) {
+    switchReadingYear(readingYearNumber(reading.year) + Number(yearButton.dataset.readingYear));
+    return;
+  }
   const shuffleButton = target?.closest("[data-quote-shuffle]");
   if (shuffleButton) {
     shuffleReadingQuote(shuffleButton);
@@ -5578,6 +5640,7 @@ readingPanelBody.addEventListener("click", async (event) => {
     } catch (error) {
       console.warn(error);
     }
+    readingYears.clear();
     Object.assign(reading, { connected: false, stats: {}, year: null, notebooks: null, progress: null, recommend: null, monthTops: null, quote: undefined, highlightCache: {}, error: "" });
     closeQuotePanel({ immediate: true });
     renderReadingPanel();

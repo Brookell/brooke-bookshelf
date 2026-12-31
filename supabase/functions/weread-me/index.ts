@@ -8,7 +8,7 @@
 // POST { action: "status" }                     -> { connected, connectedAt }
 // POST { action: "connect", wereadApiKey }      -> { connected: true }
 // POST { action: "disconnect" }                 -> { connected: false }
-// POST { action: "stats", mode }                -> reading statistics
+// POST { action: "stats", mode, year? }         -> reading statistics (year: annual stats of that year)
 // POST { action: "monthTops", year }           -> the most-read book of each month
 // POST { action: "notebooks" }                  -> books with highlights / thoughts
 // POST { action: "highlights", bookId }         -> highlights + thoughts for one book
@@ -185,8 +185,8 @@ function bookSummary(book: Record<string, unknown> | undefined) {
 // ---- Actions ----
 
 // deno-lint-ignore no-explicit-any
-async function stats(apiKey: string, mode: string): Promise<any> {
-  const data = await weread(apiKey, "/readdata/detail", { mode, baseTime: 0 });
+async function stats(apiKey: string, mode: string, baseTime = 0): Promise<any> {
+  const data = await weread(apiKey, "/readdata/detail", { mode, baseTime });
   return {
     mode,
     baseTime: data.baseTime ?? 0,
@@ -375,7 +375,11 @@ Deno.serve(async (request) => {
 
     if (action === "stats") {
       const mode = ["weekly", "monthly", "annually", "overall"].includes(body.mode) ? body.mode : "monthly";
-      return jsonResponse(await stats(saved.key, mode));
+      // An earlier year's annual stats: any moment inside that (Beijing) year.
+      const nowYear = new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear();
+      const year = Number.isInteger(body.year) && body.year >= 2015 && body.year <= nowYear ? body.year : 0;
+      const baseTime = mode === "annually" && year ? Math.floor((Date.UTC(year, 6, 1) - 8 * 3600 * 1000) / 1000) : 0;
+      return jsonResponse(await stats(saved.key, mode, baseTime));
     }
     if (action === "monthTops") {
       const nowYear = new Date(Date.now() + 8 * 3600 * 1000).getUTCFullYear();

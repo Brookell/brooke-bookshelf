@@ -8246,3 +8246,48 @@ html.is-standalone :is(.book-index, .my-shelf, .add-book-panel, .panel-scroll) {
 .poster-card .pf-sheet-status {
   color: rgba(20, 20, 20, 0.55);
 }
+
+/* Year picker over the Reading Record title: ‹ 2026 › */
+.ri-year {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0 0 12px;
+}
+
+.ri-year span {
+  min-width: 4.2em;
+  color: var(--ri-soft);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  text-indent: 0.3em;
+  font-variant-numeric: tabular-nums;
+}
+
+.ri-year button {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  padding: 0 0 2px;
+  border: 1px solid var(--ri-line);
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  font: 600 18px/1 -apple-system, "PingFang SC", Arial, sans-serif;
+}
+
+.ri-year button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.ri .ri-section {
+  transition: opacity 200ms ease;
+}
+
+.ri.is-year-loading .ri-section:nth-of-type(-n + 3) {
+  opacity: 0.35;
+}
