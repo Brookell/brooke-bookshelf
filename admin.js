@@ -6,8 +6,19 @@
   let sortKey = "created_at";
   let sortDir = "desc";
 
+  const EASE = "cubic-bezier(0.22, 0.8, 0.2, 1)";
+  const calm = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
   function show(id) {
+    const changed = $(id).hidden;
     panels.forEach((panel) => { $(panel).hidden = panel !== id; });
+    // The dashboard has its own entrance (playEntrance).
+    if (changed && id !== "dashboard" && !calm()) {
+      $(id).animate(
+        [{ opacity: 0, transform: "translateY(18px)" }, { opacity: 1, transform: "none" }],
+        { duration: 620, easing: EASE },
+      );
+    }
   }
 
   function escapeHtml(value) {
@@ -93,18 +104,80 @@
   function setGreeting() {
     const now = new Date();
     const hour = now.getHours();
-    $("greeting").textContent = `${hour < 11 ? "早上好" : hour < 18 ? "下午好" : "晚上好"} 👋`;
+    $("greeting").textContent = `${hour < 11 ? "早上好" : hour < 18 ? "下午好" : "晚上好"}`;
     $("today").textContent = now.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric", weekday: "long" });
   }
 
   function showDashboard(overview) {
+    const opening = $("dashboard").hidden;
     data = overview;
     $("headerActions").hidden = false;
     $("signedInAs").textContent = "管理员";
     show("dashboard");
+    if (opening) counted.clear();
     render();
     renderTraffic();
-    window.dispatchEvent(new Event("resize"));
+    if (opening) playEntrance();
+    syncNav();
+  }
+
+  // ---- Motion ----
+
+  let syncNav = () => {};
+  let revealObserver = null;
+
+  // Each block rises in as it scrolls into view, a beat after the one before.
+  function playEntrance() {
+    revealObserver?.disconnect();
+    const blocks = [...document.querySelectorAll("#dashboard .kpi, #dashboard .card")];
+    blocks.forEach((el) => el.classList.remove("reveal", "is-in"));
+    if (calm() || !("IntersectionObserver" in window)) return;
+    blocks.forEach((el) => el.classList.add("reveal"));
+    revealObserver = new IntersectionObserver((entries) => {
+      entries.filter((entry) => entry.isIntersecting).forEach((entry, i) => {
+        const el = entry.target;
+        revealObserver.unobserve(el);
+        el.style.setProperty("--d", `${Math.min(i, 8) * 70}ms`);
+        el.classList.add("is-in");
+        setTimeout(() => el.classList.remove("reveal", "is-in"), 2800);
+      });
+    });
+    blocks.forEach((el) => revealObserver.observe(el));
+  }
+
+  // Big numbers roll from the last value shown (0 at first) to the new one.
+  const counted = new Map();
+  function countUp(el, key, value, format) {
+    const from = counted.get(key) || 0;
+    counted.set(key, value);
+    if (from === value || calm() || document.hidden) return;
+    const digits = Number.isInteger(value) ? 1 : 10;
+    const started = performance.now();
+    const step = (now) => {
+      if (!el.isConnected) return;
+      const p = Math.min(1, Math.max(0, now - started) / 1100);
+      const eased = 1 - (1 - p) ** 4;
+      el.textContent = format(p === 1 ? value : Math.round((from + (value - from) * eased) * digits) / digits);
+      if (p < 1) requestAnimationFrame(step);
+    };
+    el.textContent = format(from);
+    requestAnimationFrame(step);
+  }
+
+  // Redraws the table rows and slides each one from its old place to its new.
+  function glideRows(body, draw) {
+    if (calm() || document.hidden) { draw(); return; }
+    const rows = () => [...body.querySelectorAll("tr[data-user]")].slice(0, 40);
+    const before = new Map(rows().map((tr) => [tr.dataset.user, tr.getBoundingClientRect().top]));
+    draw();
+    if (!before.size) return;
+    const moves = rows().map((tr) => [tr, before.get(tr.dataset.user), tr.getBoundingClientRect().top]);
+    moves.forEach(([tr, from, to]) => {
+      if (from === undefined) tr.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 360, easing: "ease" });
+      else if (Math.abs(from - to) > 1) {
+        tr.animate([{ transform: `translateY(${from - to}px)` }, { transform: "none" }], { duration: 560, easing: EASE });
+      }
+    });
   }
 
   async function load() {
@@ -115,16 +188,29 @@
       $("signInPasscode").focus();
       return;
     }
-    show("loadingPanel");
+    // Refreshing keeps the numbers on screen and rolls them to the new ones.
+    const refreshing = Boolean(data) && !$("dashboard").hidden;
+    if (refreshing) $("refreshButton").disabled = true;
+    else show("loadingPanel");
     try {
-      showDashboard((await callAdmin({ token })).data);
+      const result = await callAdmin({ token });
+      if (readToken() !== token) return; // signed out meanwhile
+      showDashboard(result.data);
     } catch (error) {
+      if (readToken() !== token) return;
       if (error.code === "signed_out") {
         writeToken("");
         return load();
       }
+      if (refreshing) {
+        $("generatedAt").textContent = `刷新失败，显示的还是之前的数据：${error.message}`;
+        window.alert("刷新失败，请稍后再试。");
+        return;
+      }
       $("deniedText").textContent = `加载失败：${error.message}`;
       show("deniedPanel");
+    } finally {
+      $("refreshButton").disabled = false;
     }
   }
 
@@ -148,6 +234,11 @@
           <em>${escapeHtml(note)}</em>
         </div>
       </div>`).join("");
+    $("overview").querySelectorAll("strong").forEach((el, i) => {
+      const [key, , value] = kpis[i];
+      if (key !== "rate") countUp(el, key, Number(value || 0), number);
+      else if (conversion !== null) countUp(el, key, conversion, (v) => `${v}%`);
+    });
 
     renderTraffic();
     renderUsage();
@@ -179,26 +270,27 @@
     const height = window.matchMedia("(max-width: 1180px)").matches ? 240 : Math.max(220, Math.min(420, room));
     const top = 16;
     const bottom = 28;
-    const slot = width / Math.max(days.length, 1);
+    const left = 26; // room for the axis numbers
+    const slot = (width - left) / Math.max(days.length, 1);
     const barWidth = Math.max(4, Math.min(12, slot * 0.34));
     const y = (value) => height - bottom - ((height - top - bottom) * value) / max;
     const bars = days.map((d, i) => {
-      const x = i * slot + (slot - barWidth) / 2;
+      const x = left + i * slot + (slot - barWidth) / 2;
       const barTop = y(d.visitors);
-      return `<rect class="bar-visitors${i === days.length - 1 ? " is-today" : ""}" x="${x.toFixed(1)}" y="${barTop.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${Math.max(0, height - bottom - barTop).toFixed(1)}" rx="${(barWidth / 2).toFixed(1)}"><title>${d.day}：访客 ${d.visitors}，访问 ${d.visits}，注册 ${d.signups}</title></rect>`;
+      return `<rect class="bar-visitors${i === days.length - 1 ? " is-today" : ""}" style="--i:${i}" x="${x.toFixed(1)}" y="${barTop.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${Math.max(0, height - bottom - barTop).toFixed(1)}" rx="${(barWidth / 2).toFixed(1)}"><title>${d.day}：访客 ${d.visitors}，访问 ${d.visits}，注册 ${d.signups}</title></rect>`;
     }).join("");
     // Join neighbouring days only where someone signed up, so the line
     // doesn't run along the baseline and hide the bars.
-    const cx = (i) => (i * slot + slot / 2).toFixed(1);
+    const cx = (i) => (left + i * slot + slot / 2).toFixed(1);
     const segments = days.slice(1).map((d, i) => (d.signups || days[i].signups
       ? `M${cx(i)},${y(days[i].signups).toFixed(1)}L${cx(i + 1)},${y(d.signups).toFixed(1)}`
       : "")).join("");
     const dots = days.map((d, i) => (d.signups
-      ? `<circle class="dot-signups" cx="${(i * slot + slot / 2).toFixed(1)}" cy="${y(d.signups).toFixed(1)}" r="4"><title>${d.day}：注册 ${d.signups}</title></circle>`
+      ? `<circle class="dot-signups" cx="${(left + i * slot + slot / 2).toFixed(1)}" cy="${y(d.signups).toFixed(1)}" r="4"><title>${d.day}：注册 ${d.signups}</title></circle>`
       : "")).join("");
     const step = width < 520 ? 7 : 5;
     const labels = days.map((d, i) => ((i % step === 0 && days.length - 1 - i >= step / 2) || i === days.length - 1
-      ? `<text x="${(i * slot + slot / 2).toFixed(1)}" y="${height - 8}" text-anchor="middle">${d.day.slice(5).replace("-", "/")}</text>`
+      ? `<text x="${(left + i * slot + slot / 2).toFixed(1)}" y="${height - 8}" text-anchor="middle">${d.day.slice(5).replace("-", "/")}</text>`
       : "")).join("");
     const grid = [...new Set([0.25, 0.5, 0.75, 1].map((f) => Math.round(max * f)))].filter(Boolean).map((value) => {
       return `<line x1="0" x2="${width}" y1="${y(value).toFixed(1)}" y2="${y(value).toFixed(1)}"/><text class="axis" x="0" y="${(y(value) - 4).toFixed(1)}">${value}</text>`;
@@ -223,10 +315,10 @@
       ["房间里有书的用户", t.users_with_books, share(t.users_with_books, t.users)],
       ["连接了微信读书", t.weread_connected, share(t.weread_connected, t.users)],
     ];
-    $("usageList").innerHTML = rows.map(([label, value, percent]) => `
+    $("usageList").innerHTML = rows.map(([label, value, percent], i) => `
       <li>
         <div class="usage-row"><span>${label}</span><b>${number(value)}</b></div>
-        <div class="meter"><i style="width:${percent}%"></i></div>
+        <div class="meter"><i style="width:${percent}%;--i:${i}"></i></div>
         <small>占注册用户 ${percent}%</small>
       </li>`).join("") + `
       <li class="usage-pair">
@@ -265,28 +357,33 @@
       body.innerHTML = `<tr><td colspan="6" class="empty">${(data.users || []).length ? "没有匹配的用户" : "还没有用户注册"}</td></tr>`;
       return;
     }
-    body.innerHTML = users.map((u) => `
-      <tr>
-        <td>
-          <span class="avatar" aria-hidden="true">${escapeHtml(Array.from(userLabel(u) || "?")[0].toUpperCase())}</span>
+    glideRows(body, () => { body.innerHTML = users.map((u) => `
+      <tr data-user="${escapeHtml(u.id)}">
+        <td><div class="person">
+          <span class="avatar is-${clothFor(u.id)}" aria-hidden="true">${escapeHtml(Array.from(userLabel(u) || "?")[0].toUpperCase())}</span>
           <span class="who"><b>${escapeHtml(userLabel(u))}</b><small>${usernameFromEmail(u.email) ? "用户名账号" : "邮箱账号"}</small></span>
-        </td>
+        </div></td>
         <td title="${escapeHtml(u.created_at)}">${formatDate(u.created_at, false)}</td>
         <td title="${escapeHtml(u.last_sign_in_at)}">${u.last_sign_in_at ? relative(u.last_sign_in_at) : "—"}</td>
         <td class="num">${u.books}</td>
         <td>${u.weread_connected ? '<span class="pill pill-on">已连接</span>' : '<span class="pill">未连接</span>'}</td>
         <td class="num"><button type="button" class="row-action" data-reset-user="${escapeHtml(u.id)}" data-reset-name="${escapeHtml(userLabel(u))}">重置密码</button></td>
-      </tr>`).join("");
+      </tr>`).join(""); });
+  }
+
+  // The same person keeps the same book colour however the table is sorted.
+  function clothFor(id) {
+    return Array.from(String(id)).reduce((sum, c) => sum + c.charCodeAt(0), 0) % 4;
   }
 
   function renderRank(id, rows, emptyText) {
     const max = Math.max(1, ...rows.map(([, value]) => parseInt(value, 10) || 0));
     $(id).innerHTML = rows.length
-      ? rows.map(([label, value]) => `
+      ? rows.map(([label, value], i) => `
         <li>
           <span class="rank-label">${escapeHtml(label)}</span>
           <span class="rank-value">${escapeHtml(value)}</span>
-          <i style="width:${((parseInt(value, 10) || 0) / max) * 100}%"></i>
+          <i style="width:${((parseInt(value, 10) || 0) / max) * 100}%;--i:${i}"></i>
         </li>`).join("")
       : `<li class="empty">${emptyText}</li>`;
   }
@@ -294,8 +391,8 @@
   function renderBooks() {
     const books = data.top_books || [];
     $("bookList").innerHTML = books.length
-      ? books.map((b) => `
-        <li>
+      ? books.map((b, i) => `
+        <li style="--i:${i}">
           <span class="cover">${b.cover ? `<img src="${escapeHtml(sharpCover(b.cover))}" alt="" loading="lazy" />` : `<span>${escapeHtml(String(b.title).slice(0, 2))}</span>`}</span>
           <b>${escapeHtml(b.title)}</b>
           <small>${escapeHtml(b.author || "")}</small>
@@ -372,15 +469,15 @@
         $("signInNote").textContent = "";
       },
       onComplete: signIn,
-      // Page palette: ink slots on a white card, lime digits once accepted.
-      accentColor: "#100e19",
-      inkColor: "#100e19",
-      slotColor: "#f3f3f5",
-      digitColor: "#d8f275",
-      dangerColor: "#ff3b30",
+      // Page palette: linen slots, pine cloth with cream digits once accepted.
+      accentColor: "#2f4a3a",
+      inkColor: "#151515",
+      slotColor: "#e6ddd0",
+      digitColor: "#f8f0e5",
+      dangerColor: "#b8402f",
       slotSize: 44,
       gap: 8,
-      radius: 12,
+      radius: 8,
       bounce: 0.2,
       settle: 0.3,
       rise: 8,
@@ -448,6 +545,13 @@
     const sections = ["overview", "traffic", "users", "content"];
     // The right-hand pane scrolls on wide screens, the page on phones.
     const main = document.querySelector(".main");
+    const thumb = document.querySelector(".nav-thumb");
+    const moveThumb = () => {
+      const link = links.find((a) => a.classList.contains("is-active"));
+      thumb.style.width = `${link.offsetWidth}px`;
+      thumb.style.height = `${link.offsetHeight}px`;
+      thumb.style.transform = `translate(${link.offsetLeft}px, ${link.offsetTop}px)`;
+    };
     const highlight = () => {
       let current = sections[0];
       const paneScrolls = main.scrollHeight > main.clientHeight + 1 && getComputedStyle(main).overflowY !== "visible";
@@ -461,7 +565,9 @@
       if (atBottom) current = sections[sections.length - 1];
       if ($("dashboard").hidden) current = sections[0];
       links.forEach((link) => link.classList.toggle("is-active", link.getAttribute("href") === `#${current}`));
+      moveThumb();
     };
+    syncNav = highlight;
     window.addEventListener("scroll", highlight, { passive: true });
     main.addEventListener("scroll", highlight, { passive: true });
     window.addEventListener("resize", highlight);
@@ -471,6 +577,8 @@
       resizeTimer = setTimeout(() => { if (data && !$("dashboard").hidden) renderTraffic(); }, 150);
     });
     highlight();
+    // First placement is instant; after that the pill glides.
+    requestAnimationFrame(() => thumb.classList.add("is-ready"));
   }
 
   // Adds the arrows, text wrapper and fill circle the flow-button CSS animates.
