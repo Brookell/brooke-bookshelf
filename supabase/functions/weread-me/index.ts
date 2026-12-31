@@ -20,7 +20,7 @@
 
 const WEREAD_GATEWAY_URL = "https://i.weread.qq.com/api/agent/gateway";
 // The `version` in Tencent/wechatreading skills/SKILL.md; see callGateway.
-const INITIAL_SKILL_VERSION = "1.0.6";
+const INITIAL_SKILL_VERSION = "1.0.7";
 const RATE_LIMIT_PER_HOUR = 200;
 
 const corsHeaders = {
@@ -130,7 +130,7 @@ async function latestSkillVersion(): Promise<string> {
   try {
     const response = await fetch(SKILL_FILE_URL, { signal: AbortSignal.timeout(5000) });
     if (!response.ok) return "";
-    const match = (await response.text()).match(/^version:\s*([0-9][0-9.]*)\s*$/m);
+    const match = (await response.text()).match(/^\s*version:\s*([0-9][0-9.]*)\s*$/m);
     return match ? match[1] : "";
   } catch {
     return "";

@@ -3,6 +3,8 @@
 // POST { query, limit }  -> { results: SearchResult[] }
 // POST { bookId }        -> { info: BookInfo | null }   (WeRead /book/info)
 // POST { coverColor: url } -> { color: "#rrggbb" | null } (cover's main colour)
+// POST { coverImage: url } -> the cover image itself, with CORS headers, so
+//   the reading poster can draw it on a canvas (cover hosts send no CORS)
 //
 // Tries WeRead's /store/search first (good Chinese coverage and covers), then
 // falls back to Google Books. Both upstream keys live in Supabase secrets:
@@ -20,7 +22,7 @@ import { decode } from "https://deno.land/x/imagescript@1.2.17/mod.ts";
 const WEREAD_GATEWAY_URL = "https://i.weread.qq.com/api/agent/gateway";
 // Must match the `version` in tencent/wechatreading skills/SKILL.md; the
 // gateway refuses older versions with an upgrade_info message.
-const INITIAL_SKILL_VERSION = Deno.env.get("WEREAD_SKILL_VERSION") || "1.0.6";
+const INITIAL_SKILL_VERSION = Deno.env.get("WEREAD_SKILL_VERSION") || "1.0.7";
 const MAX_LIMIT = 12;
 // Enough for a user to fill intros for a few dozen saved books in one go.
 const RATE_LIMIT_PER_HOUR = 120;
@@ -130,7 +132,7 @@ async function latestSkillVersion(): Promise<string> {
   try {
     const response = await fetch(SKILL_FILE_URL, { signal: AbortSignal.timeout(5000) });
     if (!response.ok) return "";
-    const match = (await response.text()).match(/^version:\s*([0-9][0-9.]*)\s*$/m);
+    const match = (await response.text()).match(/^\s*version:\s*([0-9][0-9.]*)\s*$/m);
     return match ? match[1] : "";
   } catch {
     return "";
@@ -317,6 +319,35 @@ async function coverColor(url: string): Promise<string | null> {
   return best ? rgbToHex(best.r / best.n, best.g / best.n, best.b / best.n) : null;
 }
 
+// The cover's bytes, following at most three redirects, each one checked
+// against COVER_HOSTS. Only images up to 4 MB.
+async function coverImage(url: string): Promise<{ bytes: Uint8Array; type: string } | null> {
+  let current = url;
+  for (let hop = 0; hop < 4; hop += 1) {
+    let parsed: URL;
+    try {
+      parsed = new URL(current);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "https:" || !COVER_HOSTS.some((host) => host.test(parsed.hostname))) return null;
+    const response = await fetch(parsed, { redirect: "manual" });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) return null;
+      current = new URL(location, parsed).toString();
+      continue;
+    }
+    if (!response.ok) return null;
+    const type = (response.headers.get("content-type") || "").split(";")[0].trim();
+    if (!/^image\/(jpeg|png|webp|gif)$/.test(type)) return null;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length > 4 * 1024 * 1024) return null;
+    return { bytes, type };
+  }
+  return null;
+}
+
 async function searchGoogle(query: string, limit: number): Promise<SearchResult[]> {
   const url = new URL("https://www.googleapis.com/books/v1/volumes");
   url.searchParams.set("q", query);
@@ -373,6 +404,19 @@ Deno.serve(async (request) => {
       }
       if (color) await writeCache(cacheKey, { color });
       return jsonResponse({ color });
+    }
+
+    if (body.coverImage !== undefined) {
+      let image: { bytes: Uint8Array; type: string } | null = null;
+      try {
+        image = await coverImage(String(body.coverImage || "").slice(0, 600));
+      } catch (error) {
+        console.error("cover image failed", error);
+      }
+      if (!image) return jsonResponse({ error: "cover_unavailable" }, 404);
+      return new Response(image.bytes, {
+        headers: { ...corsHeaders, "Content-Type": image.type, "Cache-Control": "private, max-age=86400" },
+      });
     }
 
     if (body.bookId !== undefined) {

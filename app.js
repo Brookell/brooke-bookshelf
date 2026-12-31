@@ -2644,31 +2644,38 @@ async function loadReadingProgress() {
   reading.progress = data.books || [];
 }
 
+// Connect page: one field with its button, a consent tick, how to get a
+// Key (folded away), and a one-line note. On phones it takes the theme
+// colour like the rest of 阅读记录 (wrapped in .ri, with its title).
 function readingConnectMarkup() {
-  return `
-    <div class="reading-connect">
-      <p>连接你的微信读书后，这里会显示你的阅读时长、阅读日历、每本书的阅读进度，以及你的划线和想法。</p>
-      <form id="readingConnectForm">
-        <label for="readingKey">微信读书 API Key</label>
-        <input id="readingKey" type="password" autocomplete="off" placeholder="wrk-xxxxxxxx" required />
-        <label class="reading-consent">
+  const compact = isCompactScreen();
+  const body = `
+    <div class="rc">
+      <p class="rc-lead">连接微信读书，看见你的阅读时长、日历和笔记。</p>
+      <form id="readingConnectForm" class="rc-form">
+        <div class="rc-field">
+          <input id="readingKey" type="password" autocomplete="off" placeholder="粘贴 wrk- 开头的 Key" aria-label="微信读书 API Key" required />
+          <button type="submit">连接</button>
+        </div>
+        <label class="rc-consent">
           <input type="checkbox" id="readingConsent" required />
-          <span>保存这个 Key，用来自动更新我的阅读数据。Key 会加密保存，可以随时断开并删除。</span>
+          <span>保存 Key 以自动更新，加密存放，可随时断开</span>
         </label>
-        <button type="submit">连接微信读书</button>
       </form>
       ${reading.error ? `<p class="reading-error">${escapeHtml(reading.error)}</p>` : ""}
-      <details class="weread-howto" open>
-        <summary>怎么获取 API Key？</summary>
+      <details class="rc-howto">
+        <summary>怎么获取 Key？</summary>
         <ol>
-          <li>在电脑或另一台设备上打开 <a href="https://weread.qq.com/r/weread-skills" target="_blank" rel="noopener">weread.qq.com/r/weread-skills</a>。</li>
-          <li>用手机上的微信读书 App 扫页面上的二维码。</li>
-          <li>按提示生成 Key，复制以 <code>wrk-</code> 开头的那一串，粘贴到上面。</li>
+          <li>在电脑上打开 <a href="https://weread.qq.com/r/weread-skills" target="_blank" rel="noopener">weread.qq.com/r/weread-skills</a></li>
+          <li>用微信读书 App 扫页面上的二维码</li>
+          <li>复制 <code>wrk-</code> 开头的那串，粘贴到上面</li>
         </ol>
       </details>
-      <p class="reading-note">没有用微信读书？阅读记录需要它的数据，不过你的书架和房间不受影响，可以照常加书、整理。</p>
-    </div>
-  `;
+      <p class="rc-note">不用微信读书也没关系，书架和房间照常可用。</p>
+    </div>`;
+  return compact
+    ? `<div class="ri ri-connect"><header class="ri-title"><p>WEREAD</p><h3>Reading<br />Record</h3></header>${body}</div>`
+    : body;
 }
 
 // WeRead timestamps are documented as seconds; accept milliseconds too so a
@@ -3273,6 +3280,289 @@ function animateInsightNumbers(previous) {
   });
 }
 
+// ---- 阅读海报 ----
+// A 2:3 image of the selected period (本周 / 本月 / 本年 / 总计): total
+// time, days, daily average, books, and the three books read longest, on
+// the theme colour. Drawn on a canvas, then saved through the share sheet
+// (Save Image on iPhone) or downloaded.
+const POSTER_W = 1080;
+const POSTER_H = 1620;
+const POSTER_SANS = '-apple-system, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif';
+const POSTER_DISPLAY = `"Syne", ${POSTER_SANS}`;
+
+function posterPeriodLabel(mode) {
+  const now = new Date();
+  if (mode === "weekly") return "本周";
+  if (mode === "monthly") return `${now.getFullYear()} 年 ${now.getMonth() + 1} 月`;
+  if (mode === "annually") return `${readingYearNumber(reading.year)} 年`;
+  return "全部时间";
+}
+
+// Cover hosts send no CORS headers, so covers come through search-books,
+// which returns the image itself. Null when it can't be had in time.
+async function posterCover(url) {
+  const cover = sharpCover(url);
+  if (!cover) return null;
+  try {
+    let blob;
+    if (cover.startsWith("data:")) {
+      blob = await (await fetch(cover)).blob();
+    } else {
+      const accessToken = await getSupabaseAccessToken();
+      if (!accessToken) return null;
+      const response = await Promise.race([
+        fetch(`${readSupabaseFunctionsUrl()}/search-books`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}`, apikey: readSupabaseAnonKey() },
+          body: JSON.stringify({ coverImage: cover }),
+        }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+      ]);
+      if (!response?.ok) return null;
+      blob = await response.blob();
+    }
+    return await createImageBitmap(blob);
+  } catch (error) {
+    console.warn("Poster cover failed", error);
+    return null;
+  }
+}
+
+function posterFit(ctx, text, maxWidth) {
+  let value = String(text || "");
+  if (ctx.measureText(value).width <= maxWidth) return value;
+  while (value && ctx.measureText(`${value}…`).width > maxWidth) value = value.slice(0, -1);
+  return `${value}…`;
+}
+
+function posterRoundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+async function drawReadingPoster(mode = reading.mode) {
+  const stats = reading.stats[mode];
+  const longest = (stats?.readLongest || []).filter((item) => item.book?.title).slice(0, 3);
+  const [covers] = await Promise.all([
+    Promise.all(longest.map((item) => posterCover(item.book.cover))),
+    document.fonts?.load(`700 120px "Syne"`).catch(() => null),
+  ]);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = POSTER_W;
+  canvas.height = POSTER_H;
+  const ctx = canvas.getContext("2d");
+  const bg = readingThemeColor(mode);
+  const ink = inkForColor(bg);
+  const P = 88;
+  const right = POSTER_W - P;
+  const rule = (y) => {
+    ctx.globalAlpha = 0.22;
+    ctx.fillRect(P, y, POSTER_W - P * 2, 2);
+    ctx.globalAlpha = 1;
+  };
+
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, POSTER_W, POSTER_H);
+  ctx.fillStyle = ink;
+  ctx.textBaseline = "alphabetic";
+
+  // Title, period and name.
+  ctx.textAlign = "left";
+  ctx.font = `700 124px ${POSTER_DISPLAY}`;
+  ctx.fillText("Reading", P - 4, 196);
+  ctx.fillText("Record", P - 4, 320);
+  ctx.textAlign = "right";
+  ctx.font = `600 36px ${POSTER_SANS}`;
+  ctx.fillText(posterPeriodLabel(mode), right, 128);
+  ctx.globalAlpha = 0.65;
+  ctx.font = `500 30px ${POSTER_SANS}`;
+  ctx.fillText(posterFit(ctx, userDisplayName(), 300), right, 178);
+  ctx.globalAlpha = 1;
+  rule(380);
+
+  // Total time, large.
+  const seconds = Number(stats?.totalReadTime) || 0;
+  const underHour = seconds < 3600;
+  const big = underHour ? String(Math.round(seconds / 60)) : hoursText(seconds);
+  ctx.textAlign = "left";
+  ctx.globalAlpha = 0.65;
+  ctx.font = `600 30px ${POSTER_SANS}`;
+  ctx.fillText("总阅读时长", P, 452);
+  ctx.globalAlpha = 1;
+  ctx.font = `700 250px ${POSTER_DISPLAY}`;
+  ctx.fillText(big, P - 8, 690);
+  const bigWidth = ctx.measureText(big).width;
+  ctx.font = `600 48px ${POSTER_SANS}`;
+  ctx.fillText(underHour ? "分钟" : "小时", P + bigWidth + 18, 684);
+  rule(760);
+
+  // Days, daily average, books.
+  const bookText = (stats?.readStat || []).find((item) => /读过/.test(item.stat))?.counts;
+  const bookCount = bookText ? Number.parseInt(bookText, 10) : (stats?.readLongest || []).length;
+  const columns = [
+    ["阅读天数", stats ? String(stats.readDays ?? 0) : "—", "天"],
+    ["日均", stats ? String(Math.round((stats.dayAverageReadTime || 0) / 60)) : "—", "分钟"],
+    ["读过", Number.isFinite(bookCount) ? String(bookCount) : "—", "本"],
+  ];
+  const colWidth = (POSTER_W - P * 2) / 3;
+  columns.forEach(([label, value, unit], i) => {
+    const x = P + colWidth * i + (i ? 32 : 0);
+    if (i) {
+      ctx.globalAlpha = 0.22;
+      ctx.fillRect(P + colWidth * i, 800, 2, 150);
+      ctx.globalAlpha = 1;
+    }
+    ctx.globalAlpha = 0.65;
+    ctx.font = `600 28px ${POSTER_SANS}`;
+    ctx.fillText(label, x, 838);
+    ctx.globalAlpha = 1;
+    ctx.font = `700 92px ${POSTER_DISPLAY}`;
+    ctx.fillText(value, x - 2, 940);
+    const w = ctx.measureText(value).width;
+    ctx.font = `600 28px ${POSTER_SANS}`;
+    ctx.fillText(unit, x + w + 10, 936);
+  });
+  rule(990);
+
+  // The books read longest.
+  ctx.globalAlpha = 0.65;
+  ctx.font = `600 30px ${POSTER_SANS}`;
+  ctx.fillText("读得最久", P, 1062);
+  ctx.globalAlpha = 1;
+  const coverW = 220;
+  const coverH = 310;
+  const gap = (POSTER_W - P * 2 - coverW * 3) / 2;
+  if (!longest.length) {
+    ctx.globalAlpha = 0.65;
+    ctx.font = `500 34px ${POSTER_SANS}`;
+    ctx.fillText("这段时间还没有阅读记录。", P, 1160);
+    ctx.globalAlpha = 1;
+  }
+  longest.forEach((item, i) => {
+    const x = P + i * (coverW + gap);
+    const y = 1092;
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.28)";
+    ctx.shadowBlur = 30;
+    ctx.shadowOffsetY = 14;
+    posterRoundRect(ctx, x, y, coverW, coverH, 10);
+    ctx.fillStyle = ink;
+    ctx.globalAlpha = covers[i] ? 1 : 0.14;
+    ctx.fill();
+    ctx.restore();
+    const image = covers[i];
+    if (image) {
+      ctx.save();
+      posterRoundRect(ctx, x, y, coverW, coverH, 10);
+      ctx.clip();
+      // Cover-fit the image into the box.
+      const scale = Math.max(coverW / image.width, coverH / image.height);
+      const w = image.width * scale;
+      const h = image.height * scale;
+      ctx.drawImage(image, x + (coverW - w) / 2, y + (coverH - h) / 2, w, h);
+      ctx.restore();
+    } else {
+      ctx.font = `600 40px ${POSTER_SANS}`;
+      ctx.textAlign = "center";
+      ctx.fillText(cleanBookTitle(item.book.title).slice(0, 4), x + coverW / 2, y + coverH / 2 + 14);
+      ctx.textAlign = "left";
+    }
+    ctx.font = `600 30px ${POSTER_SANS}`;
+    ctx.fillText(posterFit(ctx, cleanBookTitle(item.book.title), coverW), x, y + coverH + 52);
+    ctx.globalAlpha = 0.65;
+    ctx.font = `500 26px ${POSTER_SANS}`;
+    ctx.fillText(formatDuration(item.readTime), x, y + coverH + 92);
+    ctx.globalAlpha = 1;
+  });
+
+  // Footer.
+  rule(POSTER_H - 96);
+  ctx.globalAlpha = 0.65;
+  ctx.font = `700 28px ${POSTER_DISPLAY}`;
+  ctx.textAlign = "left";
+  ctx.fillText("A Room of My Own", P, POSTER_H - 44);
+  ctx.font = `500 26px ${POSTER_SANS}`;
+  ctx.textAlign = "right";
+  const today = new Date();
+  ctx.fillText(`${today.getFullYear()}.${String(today.getMonth() + 1).padStart(2, "0")}.${String(today.getDate()).padStart(2, "0")}`, right, POSTER_H - 44);
+  ctx.globalAlpha = 1;
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("poster"))), "image/png");
+  });
+}
+
+// The sheet: the poster as an image (long-press saves it on iPhone too),
+// 保存图片 and 关闭.
+async function openPosterSheet() {
+  const mode = reading.mode;
+  const label = READING_MODES.find(([id]) => id === mode)?.[1] || "";
+  const sheet = document.createElement("div");
+  sheet.className = "pf-sheet poster-sheet";
+  sheet.innerHTML = `
+    <div class="pf-sheet-card poster-card" role="dialog" aria-modal="true" aria-label="阅读海报">
+      <div class="poster-frame" data-poster-frame><p class="poster-wait">正在生成…</p></div>
+      <p class="pf-sheet-status" data-poster-status role="status"></p>
+      <div class="pf-sheet-actions">
+        <button type="button" class="pf-sheet-cancel" data-poster-close>关闭</button>
+        <button type="button" class="pf-sheet-save" data-poster-save disabled>保存图片</button>
+      </div>
+    </div>`;
+  document.body.append(sheet);
+  requestAnimationFrame(() => sheet.classList.add("is-visible"));
+
+  let file = null;
+  let objectUrl = "";
+  const status = sheet.querySelector("[data-poster-status]");
+  const saveButton = sheet.querySelector("[data-poster-save]");
+  const close = () => {
+    sheet.classList.remove("is-visible");
+    setTimeout(() => {
+      sheet.remove();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }, 260);
+  };
+  sheet.addEventListener("click", (event) => {
+    if (event.target === sheet || event.target.closest("[data-poster-close]")) close();
+  });
+  saveButton.addEventListener("click", async () => {
+    if (!file) return;
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+      } catch (error) {
+        if (error?.name !== "AbortError") status.textContent = "没能打开分享，可以长按图片保存。";
+      }
+      return;
+    }
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = file.name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  });
+
+  try {
+    const blob = await drawReadingPoster(mode);
+    if (!sheet.isConnected) return;
+    file = new File([blob], `reading-record-${mode}.png`, { type: "image/png" });
+    objectUrl = URL.createObjectURL(blob);
+    sheet.querySelector("[data-poster-frame]").innerHTML = `<img src="${objectUrl}" alt="${escapeHtml(label)}阅读海报" />`;
+    status.textContent = "也可以长按图片保存";
+    saveButton.disabled = false;
+  } catch (error) {
+    console.warn(error);
+    status.textContent = "海报生成失败，请稍后再试。";
+  }
+}
+
 function readingInsightsMarkup() {
   const stats = reading.stats[reading.mode];
   const year = reading.year;
@@ -3307,6 +3597,7 @@ function readingInsightsMarkup() {
       <section class="ri-section">
         ${readingSegmentMarkup()}
         ${insightsStatsMarkup(stats)}
+        <button type="button" class="ri-poster" data-reading-poster>生成海报</button>
       </section>
 
       ${progressBooks.length ? `
@@ -5249,6 +5540,10 @@ readingPanelBody.addEventListener("click", async (event) => {
     if (!readingSegmentState.suppressClick) {
       selectReadingMode(modeButton.closest(".rubber-segment"), modeButton.dataset.readingMode);
     }
+    return;
+  }
+  if (target?.closest("[data-reading-poster]")) {
+    openPosterSheet();
     return;
   }
   const shuffleButton = target?.closest("[data-quote-shuffle]");
