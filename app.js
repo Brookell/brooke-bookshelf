@@ -189,6 +189,7 @@ const roomNameOrDefault = (value) => {
 const THEME_STORAGE_KEY = "brooke-bookshelf:theme:v1";
 const AVATAR_STORAGE_KEY = "brooke-bookshelf:avatar:v1";
 const DISPLAY_NAME_STORAGE_KEY = "brooke-bookshelf:display-name:v1";
+const NOTES_CACHE_STORAGE_KEY = "brooke-bookshelf:notes-cache:v1";
 
 // Theme colour for 阅读记录, 笔记 and 我的 (picked on 我的). Each colour is
 // tuned so its ink reads on it. 'follow' keeps the old behaviour: each page
@@ -740,6 +741,15 @@ function readSupabaseFunctionsUrl() {
   return String(window.BROOKE_SUPABASE_FUNCTIONS_URL || DEFAULT_SUPABASE_FUNCTIONS_URL).replace(/\/+$/, "");
 }
 
+// Functions run next to the database (Seoul) instead of wherever the
+// visitor's network looks closest (a VPN in Germany meant Frankfurt, with
+// every database query and WeRead call crossing the world).
+const SUPABASE_FUNCTION_REGION = "ap-northeast-2";
+
+function supabaseFunctionUrl(name) {
+  return `${readSupabaseFunctionsUrl()}/${name}?forceFunctionRegion=${SUPABASE_FUNCTION_REGION}`;
+}
+
 function readSupabaseUrl() {
   return String(window.BROOKE_SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/+$/, "");
 }
@@ -1186,7 +1196,7 @@ async function signOutEverywhere() {
   }
   // Everything a signed-in user has is already in Supabase, so clear this
   // browser's copy to keep the next person on a shared computer out of it.
-  [AUTH_STORAGE_KEY, SHELF_STORAGE_KEY, CUSTOM_BOOKS_STORAGE_KEY, ROOM_NAME_STORAGE_KEY, ROOM_DEFAULT_STORAGE_KEY, AVATAR_STORAGE_KEY, DISPLAY_NAME_STORAGE_KEY]
+  [AUTH_STORAGE_KEY, SHELF_STORAGE_KEY, CUSTOM_BOOKS_STORAGE_KEY, ROOM_NAME_STORAGE_KEY, ROOM_DEFAULT_STORAGE_KEY, AVATAR_STORAGE_KEY, DISPLAY_NAME_STORAGE_KEY, NOTES_CACHE_STORAGE_KEY]
     .forEach((key) => window.localStorage.removeItem(key));
   window.location.reload();
 }
@@ -1893,7 +1903,7 @@ async function fetchBookSearch(query, { limit = 8, signal = null } = {}) {
   const accessToken = await getSupabaseAccessToken();
   if (accessToken) {
     try {
-      const response = await fetch(`${readSupabaseFunctionsUrl()}/search-books`, {
+      const response = await fetch(supabaseFunctionUrl("search-books"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1971,7 +1981,7 @@ async function syncWereadShelf(apiKey) {
 
   try {
     const accessToken = await getSupabaseAccessToken();
-    const response = await fetch(`${readSupabaseFunctionsUrl()}/sync-weread-shelf`, {
+    const response = await fetch(supabaseFunctionUrl("sync-weread-shelf"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -2374,7 +2384,7 @@ const reading = {
 async function callWereadMe(action, extra = {}) {
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) throw Object.assign(new Error("sign in"), { code: "sign_in_required" });
-  const response = await fetch(`${readSupabaseFunctionsUrl()}/weread-me`, {
+  const response = await fetch(supabaseFunctionUrl("weread-me"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -2942,7 +2952,7 @@ function pickWeightedNotebook(exclude = new Set()) {
   return books.find((entry) => (roll -= entry.highlights) < 0) || books[books.length - 1] || null;
 }
 
-async function pickReadingQuote() {
+async function pickReadingQuote({ waitColor = true } = {}) {
   const tried = new Set();
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const item = pickWeightedNotebook(tried);
@@ -2953,17 +2963,17 @@ async function pickReadingQuote() {
     if (!choices.length) continue;
     const text = choices[Math.floor(Math.random() * choices.length)];
     const quote = { text: text.length > 160 ? `${text.slice(0, 158)}…` : text, title: item.book.title, author: item.book.author || "", cover: item.book.cover || "" };
-    await loadQuoteColor(quote);
+    if (waitColor) await loadQuoteColor(quote);
     return quote;
   }
   return null;
 }
 
-async function loadReadingQuote() {
+async function loadReadingQuote(options) {
   if (reading.quote !== undefined) return;
   reading.quote = null;
   try {
-    reading.quote = await pickReadingQuote();
+    reading.quote = await pickReadingQuote(options);
   } catch (error) {
     console.warn("Reading quote failed", error);
   }
@@ -3016,6 +3026,7 @@ async function shuffleReadingQuote(button, root = readingPanelBody) {
       box.setAttribute("style", quoteColorStyle(next));
       box.classList.toggle("has-cover", Boolean(next.cover));
       box.innerHTML = readingQuoteCardInner(next);
+      saveNotesCache();
     }
   } catch (error) {
     console.warn("Reading quote failed", error);
@@ -3364,7 +3375,7 @@ async function posterCover(url) {
       const accessToken = await getSupabaseAccessToken();
       if (!accessToken) return null;
       const response = await Promise.race([
-        fetch(`${readSupabaseFunctionsUrl()}/search-books`, {
+        fetch(supabaseFunctionUrl("search-books"), {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}`, apikey: readSupabaseAnonKey() },
           body: JSON.stringify({ coverImage: cover }),
@@ -4669,7 +4680,7 @@ async function fetchCoverColor(url) {
   if (url.startsWith("data:")) return readLocalCoverColor(url);
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) return null;
-  const response = await fetch(`${readSupabaseFunctionsUrl()}/search-books`, {
+  const response = await fetch(supabaseFunctionUrl("search-books"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -4746,7 +4757,7 @@ function needsRealIntro(book) {
 async function callBookFunction(body) {
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) return null;
-  const response = await fetch(`${readSupabaseFunctionsUrl()}/search-books`, {
+  const response = await fetch(supabaseFunctionUrl("search-books"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -5641,6 +5652,7 @@ readingPanelBody.addEventListener("click", async (event) => {
       console.warn(error);
     }
     readingYears.clear();
+    clearNotesCache();
     Object.assign(reading, { connected: false, stats: {}, year: null, notebooks: null, progress: null, recommend: null, monthTops: null, quote: undefined, highlightCache: {}, error: "" });
     closeQuotePanel({ immediate: true });
     renderReadingPanel();
@@ -6414,6 +6426,85 @@ function notesListMarkup() {
     </section>`;
 }
 
+// The 笔记 page opens at once from this browser's copy (the notes list, a
+// few books' highlights and their cover colours) and refreshes the list in
+// the background; only the very first visit waits for WeRead.
+function readNotesCache() {
+  try {
+    const data = JSON.parse(window.localStorage.getItem(NOTES_CACHE_STORAGE_KEY) || "null");
+    const userId = supabaseSession?.user?.id;
+    if (!data || !userId || data.userId !== userId || !Array.isArray(data.notebooks)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function saveNotesCache() {
+  const userId = supabaseSession?.user?.id;
+  if (!userId || !reading.notebooks) return;
+  const highlights = {};
+  Object.entries(reading.highlightCache).slice(-8).forEach(([bookId, texts]) => {
+    if (texts?.length) highlights[bookId] = texts.slice(0, 80);
+  });
+  const colors = {};
+  reading.notebooks.forEach((entry) => {
+    const cover = entry.book?.cover;
+    if (cover && highlights[entry.book.bookId] && reading.themeColors[cover]) colors[cover] = reading.themeColors[cover];
+  });
+  try {
+    window.localStorage.setItem(NOTES_CACHE_STORAGE_KEY, JSON.stringify({ userId, notebooks: reading.notebooks, highlights, colors, savedAt: Date.now() }));
+  } catch { /* storage full or private mode */ }
+}
+
+function clearNotesCache() {
+  try { window.localStorage.removeItem(NOTES_CACHE_STORAGE_KEY); } catch { /* private mode */ }
+}
+
+// A random highlight from the books whose highlights are already here.
+function pickCachedQuote() {
+  const books = (reading.notebooks || []).filter((entry) => entry.book?.bookId && reading.highlightCache[entry.book.bookId]?.length);
+  const total = books.reduce((sum, entry) => sum + Math.max(1, entry.highlights), 0);
+  let roll = Math.random() * total;
+  const item = books.find((entry) => (roll -= Math.max(1, entry.highlights)) < 0) || books[books.length - 1];
+  if (!item) return null;
+  const texts = reading.highlightCache[item.book.bookId];
+  const text = texts[Math.floor(Math.random() * texts.length)];
+  return { text: text.length > 160 ? `${text.slice(0, 158)}…` : text, title: item.book.title, author: item.book.author || "", cover: item.book.cover || "" };
+}
+
+// The cover colour arrives after the page is up; tint it in place.
+async function paintNotesQuoteColor() {
+  const quote = reading.quote;
+  if (!quote?.cover || reading.themeColors[quote.cover]) return;
+  await loadQuoteColor(quote);
+  if (reading.quote !== quote || !reading.themeColors[quote.cover]) return;
+  saveNotesCache();
+  if (quotePanel.hidden || notes.view !== "list") return;
+  applyNotesColor(quote);
+  quotePanelBody.querySelector(".quote-panel-card")?.setAttribute("style", quoteColorStyle(quote));
+}
+
+async function refreshNotesList() {
+  try {
+    reading.notebooks = (await callWereadMe("notebooks")).books || [];
+    saveNotesCache();
+    if (quotePanel.hidden || notes.view !== "list") return;
+    const section = quotePanelBody.querySelector(".notes-all");
+    if (section) {
+      section.outerHTML = notesListMarkup();
+      window.lucide?.createIcons({ attrs: { "aria-hidden": "true" } });
+    }
+  } catch (error) {
+    console.warn(error);
+    if (error.code === "not_connected") {
+      clearNotesCache();
+      Object.assign(reading, { connected: false, notebooks: null, quote: undefined, highlightCache: {} });
+      if (!quotePanel.hidden) renderQuotePanel("connect");
+    }
+  }
+}
+
 // The whole 笔记 page takes the colour of the book the random note is
 // from, with ink that reads on it; plain paper until a colour is known.
 function applyNotesColor(quote = reading.quote) {
@@ -6503,31 +6594,52 @@ async function openQuotePanel() {
     renderQuotePanel();
     return;
   }
+  if (!reading.notebooks && reading.connected !== false) {
+    const cached = readNotesCache();
+    if (cached) {
+      reading.notebooks = cached.notebooks;
+      Object.entries(cached.highlights || {}).forEach(([bookId, texts]) => {
+        if (!reading.highlightCache[bookId]) reading.highlightCache[bookId] = texts;
+      });
+      reading.themeColors = { ...(cached.colors || {}), ...reading.themeColors };
+      reading.quote = pickCachedQuote();
+      if (reading.quote) {
+        renderQuotePanel();
+        paintNotesQuoteColor();
+        refreshNotesList();
+        return;
+      }
+      reading.notebooks = null;
+    }
+  }
   notesProgress.reset();
   renderQuotePanel("loading");
-  notesProgress.set(0.08);
+  notesProgress.set(0.1);
   try {
-    if (reading.connected === null) reading.connected = Boolean((await callWereadMe("status")).connected);
-    notesProgress.set(0.3);
-    if (!reading.connected) {
+    if (reading.connected === false) {
       notesProgress.reset();
       renderQuotePanel("connect");
       return;
     }
+    // No separate status call: notebooks answers not_connected itself.
     if (!reading.notebooks) reading.notebooks = (await callWereadMe("notebooks")).books || [];
+    reading.connected = true;
     notesProgress.set(0.62);
     reading.quote = undefined;
-    await loadReadingQuote();
+    await loadReadingQuote({ waitColor: false });
     await notesProgress.finish();
   } catch (error) {
     console.warn(error);
     if (error.code === "not_connected") {
       reading.connected = false;
+      notesProgress.reset();
       renderQuotePanel("connect");
       return;
     }
   }
   renderQuotePanel();
+  paintNotesQuoteColor();
+  saveNotesCache();
 }
 
 function closeQuotePanel({ immediate = false } = {}) {

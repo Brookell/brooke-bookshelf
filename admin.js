@@ -87,7 +87,7 @@
 
   function functionsUrl() {
     const url = String(window.BROOKE_SUPABASE_URL || "").replace(/\/+$/, "");
-    return url ? `${url}/functions/v1/admin-passcode` : "";
+    return url ? `${url}/functions/v1/admin-passcode?forceFunctionRegion=ap-northeast-2` : "";
   }
 
   async function callAdmin(payload) {
